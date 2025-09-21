@@ -8,6 +8,7 @@ import os
 import shutil
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, Union
 
@@ -46,6 +47,242 @@ LIBMP3LAME_CODEC = 'libmp3lame'  # MP3音訊編碼器
 # Size conversion constants - 檔案大小轉換常數
 BYTES_TO_MB = 1024 * 1024        # 位元組轉MB
 BYTES_TO_GB = 1024 ** 3          # 位元組轉GB
+
+
+@dataclass
+class PlaylistItem:
+    """播放序列項目"""
+    file_path: str
+    order_index: int
+    
+    @property
+    def filename(self) -> str:
+        """獲取文件名"""
+        return os.path.basename(self.file_path)
+    
+    def __str__(self) -> str:
+        return f"{self.order_index + 1}. {self.filename}"
+
+
+class PlaylistManager:
+    """播放列表管理器"""
+    
+    def __init__(self):
+        """初始化播放列表管理器"""
+        self.items: List[PlaylistItem] = []
+        self._next_order = 0
+    
+    def add_file(self, file_path: str, audio_repeater=None) -> bool:
+        """
+        智慧型添加文件到播放序列（自動處理格式差異）
+        
+        Args:
+            file_path: 文件路徑
+            audio_repeater: AudioRepeater實例（用於音頻參數檢查）
+            
+        Returns:
+            是否成功添加
+        """
+        if not os.path.exists(file_path):
+            return False
+        
+        # 如果有audio_repeater且已有項目，進行智慧型檢查
+        processed_file = file_path
+        if audio_repeater and self.items:
+            processed_file = self._smart_process_file(file_path, audio_repeater)
+            
+        item = PlaylistItem(processed_file, self._next_order)
+        self.items.append(item)
+        self._next_order += 1
+        return True
+    
+    def remove_item(self, index: int) -> bool:
+        """
+        移除指定索引的項目
+        
+        Args:
+            index: 項目索引
+            
+        Returns:
+            是否成功移除
+        """
+        if 0 <= index < len(self.items):
+            self.items.pop(index)
+            self._reorder_items()
+            return True
+        return False
+    
+    def move_item_up(self, index: int) -> bool:
+        """
+        將項目向上移動
+        
+        Args:
+            index: 項目索引
+            
+        Returns:
+            是否成功移動
+        """
+        if 0 < index < len(self.items):
+            self.items[index], self.items[index - 1] = self.items[index - 1], self.items[index]
+            self._reorder_items()
+            return True
+        return False
+    
+    def move_item_down(self, index: int) -> bool:
+        """
+        將項目向下移動
+        
+        Args:
+            index: 項目索引
+            
+        Returns:
+            是否成功移動
+        """
+        if 0 <= index < len(self.items) - 1:
+            self.items[index], self.items[index + 1] = self.items[index + 1], self.items[index]
+            self._reorder_items()
+            return True
+        return False
+    
+    
+    def clear(self) -> None:
+        """清空播放列表"""
+        self.items.clear()
+        self._next_order = 0
+    
+    def get_total_duration_estimate(self, duration_func) -> Optional[float]:
+        """
+        估算播放序列總時長
+        
+        Args:
+            duration_func: 獲取單個文件時長的函數
+            
+        Returns:
+            總時長（秒），失敗時返回None
+        """
+        total_duration = 0
+        for item in self.items:
+            duration = duration_func(item.file_path)
+            if duration is None:
+                return None
+            total_duration += duration
+        return total_duration
+    
+    def generate_file_sequence(self) -> List[str]:
+        """
+        生成用於FFmpeg的文件序列
+        
+        Returns:
+            按播放順序排列的文件路徑列表
+        """
+        return [item.file_path for item in self.items]
+    
+    def _reorder_items(self) -> None:
+        """重新排序項目的order_index"""
+        for i, item in enumerate(self.items):
+            item.order_index = i
+    
+    def __len__(self) -> int:
+        return len(self.items)
+    
+    def __bool__(self) -> bool:
+        return len(self.items) > 0
+    
+    def _smart_process_file(self, file_path: str, audio_repeater) -> str:
+        """
+        智慧型處理文件，確保與現有文件參數兼容
+        
+        Args:
+            file_path: 新文件路徑
+            audio_repeater: AudioRepeater實例
+            
+        Returns:
+            處理後的文件路徑（可能是原文件或預處理後的文件）
+        """
+        try:
+            # 獲取新文件的音頻資訊
+            new_info = audio_repeater.get_audio_info(file_path)
+            if not new_info:
+                return file_path  # 無法獲取資訊，直接使用原文件
+            
+            # 獲取第一個文件的音頻資訊作為標準
+            first_file = self.items[0].file_path
+            first_info = audio_repeater.get_audio_info(first_file)
+            if not first_info:
+                return file_path  # 無法獲取參考資訊，直接使用原文件
+            
+            # 檢查是否需要處理
+            need_process = (
+                new_info['sample_rate'] != first_info['sample_rate'] or
+                new_info['channels'] != first_info['channels']
+            )
+            
+            if not need_process:
+                return file_path  # 參數兼容，直接使用原文件
+            
+            # 需要預處理
+            return self._auto_preprocess_file(file_path, first_info, audio_repeater)
+            
+        except Exception:
+            # 處理失敗時返回原文件
+            return file_path
+    
+    def _auto_preprocess_file(self, file_path: str, target_info: dict, audio_repeater) -> str:
+        """
+        自動預處理文件以匹配目標參數
+        
+        Args:
+            file_path: 原文件路徑
+            target_info: 目標音頻參數
+            audio_repeater: AudioRepeater實例
+            
+        Returns:
+            預處理後的文件路徑
+        """
+        import tempfile
+        import subprocess
+        import time
+        
+        try:
+            # 檢查FFmpeg
+            ffmpeg_path = self._find_ffmpeg()
+            if not ffmpeg_path:
+                return file_path  # FFmpeg不可用，返回原文件
+            
+            # 創建臨時文件
+            temp_dir = tempfile.gettempdir()
+            filename = os.path.splitext(os.path.basename(file_path))[0]
+            temp_file = os.path.join(temp_dir, f"auto_processed_{filename}_{int(time.time())}.wav")
+            
+            # 構建FFmpeg命令
+            cmd = [
+                ffmpeg_path, '-y', '-i', file_path,
+                '-ar', str(target_info['sample_rate']),
+                '-ac', str(target_info['channels']),
+                '-c:a', 'pcm_s16le',
+                temp_file
+            ]
+            
+            # 執行預處理
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=FFMPEG_TIMEOUT, encoding='utf-8',
+                                  errors='ignore')
+            
+            if result.returncode == 0 and os.path.exists(temp_file):
+                return temp_file
+            else:
+                # 預處理失敗，清理並返回原文件
+                if os.path.exists(temp_file):
+                    os.unlink(temp_file)
+                return file_path
+                
+        except Exception:
+            return file_path
+    
+    def _find_ffmpeg(self) -> Optional[str]:
+        """查找FFmpeg執行文件"""
+        import shutil
+        return shutil.which('ffmpeg') or shutil.which('ffmpeg.exe')
 
 
 class RemovableMediaManager:
@@ -591,6 +828,31 @@ class AudioRepeater:
         except Exception:
             return None
 
+    def get_audio_info(self, file_path: str) -> Optional[Dict]:
+        """
+        獲取音訊檔案的詳細資訊
+        
+        Args:
+            file_path: 音訊檔案路徑
+            
+        Returns:
+            音訊資訊字典，失敗時返回 None
+        """
+        try:
+            audio_file = File(file_path)
+            if audio_file is not None and hasattr(audio_file, 'info'):
+                info = audio_file.info
+                return {
+                    'duration': info.length,
+                    'bitrate': getattr(info, 'bitrate', 'Unknown'),
+                    'sample_rate': getattr(info, 'sample_rate', 'Unknown'),
+                    'channels': getattr(info, 'channels', 'Unknown'),
+                    'format': os.path.splitext(file_path)[1].lower().lstrip('.')
+                }
+            return None
+        except Exception:
+            return None
+
     def calculate_repeat_count(self, audio_duration: float, 
                              target_minutes: float) -> int:
         """
@@ -606,6 +868,96 @@ class AudioRepeater:
         target_seconds = target_minutes * 60
         return math.ceil(target_seconds / audio_duration)
 
+    def create_repeated_audio_from_playlist(self, playlist: PlaylistManager, 
+                                          base_repeat_count: int,
+                                          output_path: str, output_format: str) -> Tuple[bool, str, Optional[str]]:
+        """
+        從播放列表創建音訊檔案（兩階段處理）
+        
+        Args:
+            playlist: 播放列表管理器
+            base_repeat_count: 基底音频的重複次數
+            output_path: 輸出檔案路徑
+            output_format: 輸出格式
+            
+        Returns:
+            (成功狀態, 訊息, 實際輸出路徑)
+        """
+        if not playlist:
+            return False, "錯誤：播放列表為空", None
+        
+        try:
+            # 階段1：創建基底音訊（播放列表組合）
+            temp_base_path = self._generate_temp_base_path(output_path, output_format)
+            success, message, base_file = self._create_base_from_playlist(
+                playlist, temp_base_path, output_format
+            )
+            
+            if not success:
+                return False, f"基底創建失敗：{message}", None
+            
+            # 階段2：重複基底音訊（使用原有邏輯）
+            final_success, final_message, final_path = self.create_repeated_audio(
+                base_file, base_repeat_count, output_path, output_format
+            )
+            
+            # 清理臨時文件
+            self._cleanup_temp_file(base_file)
+            
+            if final_success:
+                return True, f"播放列表處理完成：{final_message}", final_path
+            else:
+                return False, f"基底重複失敗：{final_message}", None
+                
+        except Exception as e:
+            return False, f"錯誤：{str(e)}", None
+
+    def _generate_temp_base_path(self, output_path: str, output_format: str) -> str:
+        """
+        生成臨時基底檔案路徑
+        
+        Args:
+            output_path: 最終輸出路徑
+            output_format: 輸出格式
+            
+        Returns:
+            臨時基底檔案路徑
+        """
+        import tempfile
+        temp_dir = os.path.dirname(output_path)
+        temp_name = f"playlist_base_{int(time.time())}.{output_format}"
+        return os.path.join(temp_dir, temp_name)
+
+    def _create_base_from_playlist(self, playlist: PlaylistManager, 
+                                  temp_base_path: str, output_format: str) -> Tuple[bool, str, Optional[str]]:
+        """
+        從播放列表創建基底音訊檔案
+        
+        Args:
+            playlist: 播放列表管理器
+            temp_base_path: 臨時基底檔案路徑
+            output_format: 輸出格式
+            
+        Returns:
+            (成功狀態, 訊息, 基底檔案路徑)
+        """
+        try:
+            # 生成播放列表的文件序列
+            file_sequence = playlist.generate_file_sequence()
+            
+            # 使用現有的文件序列處理邏輯創建基底檔案
+            success, message, actual_path = self._create_from_file_sequence(
+                file_sequence, temp_base_path, output_format
+            )
+            
+            if success:
+                return True, "基底音訊創建成功", actual_path
+            else:
+                return False, message, None
+                
+        except Exception as e:
+            return False, f"基底創建錯誤：{str(e)}", None
+
     def create_repeated_audio(self, file_path: str, repeat_count: int,
                             output_path: str, output_format: str) -> Tuple[bool, str, Optional[str]]:
         """
@@ -620,19 +972,165 @@ class AudioRepeater:
         Returns:
             (成功狀態, 訊息, 實際輸出路徑)
         """
+        # 向後兼容：將單文件轉換為文件序列
+        file_sequence = [file_path] * repeat_count
+        return self._create_from_file_sequence(file_sequence, output_path, output_format)
+
+    def _create_from_file_sequence(self, file_sequence: List[str], 
+                                  output_path: str, output_format: str) -> Tuple[bool, str, Optional[str]]:
+        """
+        從文件序列創建音訊檔案
+        
+        Args:
+            file_sequence: 文件路徑序列
+            output_path: 輸出檔案路徑
+            output_format: 輸出格式
+            
+        Returns:
+            (成功狀態, 訊息, 實際輸出路徑)
+        """
+        if not file_sequence:
+            return False, "錯誤：文件序列為空", None
+            
         try:
             ffmpeg_path = self._find_ffmpeg()
             
             if not ffmpeg_path:
-                return self._handle_no_ffmpeg(file_path, repeat_count, 
-                                            output_path, output_format)
+                return self._handle_no_ffmpeg_sequence(file_sequence, output_path, output_format)
 
-            return self._create_with_ffmpeg(ffmpeg_path, file_path, 
-                                          repeat_count, output_path, 
-                                          output_format)
+            return self._create_with_ffmpeg_sequence(ffmpeg_path, file_sequence, 
+                                                   output_path, output_format)
 
         except Exception as e:
             return False, f"錯誤：{str(e)}", None
+
+    def _handle_no_ffmpeg_sequence(self, file_sequence: List[str], 
+                                  output_path: str, output_format: str) -> Tuple[bool, str, Optional[str]]:
+        """處理沒有 FFmpeg 時的文件序列情況"""
+        output_ext = output_format.lower()
+        
+        # 檢查所有文件是否都是WAV格式
+        for file_path in file_sequence:
+            input_ext = os.path.splitext(file_path)[1].lower().lstrip('.')
+            if input_ext != 'wav' or output_ext != 'wav':
+                error_msg = ("錯誤：找不到 ffmpeg.exe。播放列表模式僅支援所有檔案都是 WAV 格式，"
+                           "其他格式需要 ffmpeg 正確處理檔頭")
+                return False, error_msg, None
+        
+        # 所有文件都是WAV，可以使用Python合併
+        return self._create_sequence_wav_python(file_sequence, output_path)
+
+    def _create_with_ffmpeg_sequence(self, ffmpeg_path: str, file_sequence: List[str],
+                                   output_path: str, output_format: str) -> Tuple[bool, str, Optional[str]]:
+        """使用 FFmpeg 處理文件序列"""
+        import subprocess
+        
+        temp_dir = os.path.dirname(output_path)
+        list_file = os.path.join(temp_dir, 'filelist.txt')
+
+        try:
+            self._create_filelist_from_sequence(list_file, file_sequence)
+            cmd = self._build_ffmpeg_command_for_sequence(ffmpeg_path, list_file, 
+                                                        file_sequence, output_path, 
+                                                        output_format)
+            
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=FFMPEG_TIMEOUT, encoding='utf-8',
+                                  errors='ignore')
+
+            if result.returncode == 0:
+                return True, f"成功創建檔案：{output_path}", output_path
+            else:
+                return False, f"ffmpeg 錯誤：{result.stderr}", None
+
+        finally:
+            self._cleanup_temp_file(list_file)
+
+    def _create_filelist_from_sequence(self, list_file: str, file_sequence: List[str]) -> None:
+        """從文件序列創建 FFmpeg 檔案列表"""
+        with open(list_file, 'w', encoding='utf-8') as f:
+            for file_path in file_sequence:
+                f.write(f"file '{os.path.abspath(file_path)}'\n")
+
+    def _build_ffmpeg_command_for_sequence(self, ffmpeg_path: str, list_file: str,
+                                         file_sequence: List[str], output_path: str,
+                                         output_format: str) -> List[str]:
+        """為文件序列建立 FFmpeg 命令"""
+        # 對於文件序列，使用第一個文件來決定輸入格式
+        first_file = file_sequence[0]
+        input_ext = os.path.splitext(first_file)[1].lower().lstrip('.')
+        output_ext = output_format.lower()
+
+        base_cmd = [ffmpeg_path, '-y', '-f', 'concat', '-safe', '0',
+                   '-i', list_file]
+
+        format_mapping = {
+            'm4a': 'mp4',
+            'mp4': 'mp4',
+            'mp3': 'mp3',
+            'wav': 'wav',
+            'flac': 'flac',
+            'ogg': 'ogg'
+        }
+
+        input_format = format_mapping.get(input_ext, input_ext)
+        target_format = format_mapping.get(output_ext, output_ext)
+
+        # 如果所有文件格式相同且與輸出格式匹配，使用copy模式
+        all_same_format = all(
+            os.path.splitext(f)[1].lower().lstrip('.') == input_ext 
+            for f in file_sequence
+        )
+
+        if all_same_format and (input_format == target_format or 
+                               (input_ext == 'm4a' and output_ext == 'm4a')):
+            return base_cmd + ['-c', 'copy', output_path]
+        elif output_format.lower() == 'mp3':
+            return base_cmd + ['-c:a', LIBMP3LAME_CODEC, '-b:a', 
+                              DEFAULT_MP3_BITRATE, output_path]
+        elif output_format.lower() == 'wav':
+            return base_cmd + ['-c:a', PCM_S16LE_CODEC, output_path]
+        else:
+            return base_cmd + ['-c', 'copy', output_path]
+
+    def _create_sequence_wav_python(self, file_sequence: List[str], 
+                                   output_path: str) -> Tuple[bool, str, Optional[str]]:
+        """
+        使用純 Python 合併 WAV 文件序列
+        
+        Args:
+            file_sequence: WAV文件路徑序列
+            output_path: 輸出檔案路徑
+            
+        Returns:
+            (成功狀態, 訊息, 輸出路徑)
+        """
+        try:
+            import wave
+            
+            # 讀取第一個文件獲取參數
+            with wave.open(file_sequence[0], 'rb') as first_wav:
+                params = first_wav.getparams()
+            
+            # 創建輸出文件
+            with wave.open(output_path, 'wb') as output_wav:
+                output_wav.setparams(params)
+                
+                # 依序讀取並寫入每個文件
+                for file_path in file_sequence:
+                    with wave.open(file_path, 'rb') as input_wav:
+                        # 驗證參數是否相同
+                        if input_wav.getparams() != params:
+                            return False, f"錯誤：WAV 文件參數不一致：{os.path.basename(file_path)}", None
+                        
+                        frames = input_wav.readframes(input_wav.getnframes())
+                        output_wav.writeframes(frames)
+
+            success_msg = f"成功創建檔案：{output_path}（純 Python WAV 處理）"
+            return True, success_msg, output_path
+
+        except Exception as e:
+            return False, f"WAV 序列處理錯誤：{str(e)}", None
 
     def _find_ffmpeg(self) -> Optional[str]:
         """尋找 FFmpeg 執行檔"""
@@ -774,6 +1272,8 @@ class AudioRepeaterGUI:
     def __init__(self):
         """初始化 GUI 管理器"""
         self.repeater = AudioRepeater()
+        self.playlist_manager = PlaylistManager()
+        self.playlist_mode = False  # 播放列表模式開關
         self.window = self._create_window()
         self.media_manager = None
         self.current_drives = []
@@ -791,7 +1291,7 @@ class AudioRepeaterGUI:
         # 標題和狀態
         layout.extend(self._create_header_section())
         
-        # 音訊檔案選擇和設定
+        # 音訊檔案選擇和設定（包含播放列表管理）
         layout.extend(self._create_audio_section())
         
         # 媒體管理區域
@@ -823,6 +1323,25 @@ class AudioRepeaterGUI:
              sg.Text('未選擇檔案', key='-DURATION-', size=(INPUT_WIDTH, 1), 
                     text_color='gray')],
             
+            [sg.HSeparator()],
+            
+            # 模式選擇區域
+            [sg.Checkbox('播放列表模式', key='-PLAYLIST_MODE-', 
+                        default=False, enable_events=True, 
+                        font=('Arial', 10, 'bold')),
+             sg.Text('（支援多檔案組合與順序調整）', text_color='gray')],
+            
+            [sg.HSeparator()],
+            
+            # 播放列表管理區域
+            [sg.Button('▶ 播放列表管理', key='-TOGGLE_PLAYLIST-', 
+                      font=('Arial', 10, 'bold'),
+                      button_color=('black', 'lightgray'), 
+                      border_width=0, size=(20, 1))],
+            
+            [sg.pin(sg.Column(self._create_playlist_management(), 
+                             key='-PLAYLIST_SECTION-', visible=False))],
+            
             [sg.Text('目標時間(分鐘):', size=(LABEL_WIDTH, 1)),
              sg.Input(key='-TARGET_TIME-', size=(10, 1)),
              sg.Text('分鐘')],
@@ -852,6 +1371,45 @@ class AudioRepeaterGUI:
              sg.Button('退出', size=(BUTTON_WIDTH, 1))],
             
             [sg.HSeparator()],
+        ]
+
+
+    def _create_playlist_management(self) -> List[List[sg.Element]]:
+        """創建播放序列管理區域"""
+        return [
+            # 添加文件區域
+            [sg.Text('添加音訊檔案:', size=(LABEL_WIDTH, 1)),
+             sg.Input(key='-PLAYLIST_FILE-', size=(35, 1)),
+             sg.FileBrowse('選擇檔案', key='-PLAYLIST_BROWSE-', 
+                          file_types=AUDIO_FILE_TYPES),
+             sg.Button('添加到序列', key='-ADD_TO_PLAYLIST-', size=(12, 1))],
+            
+            # 播放序列顯示與操作
+            [sg.Text('播放序列:', size=(LABEL_WIDTH, 1)),
+             sg.Listbox([], key='-PLAYLIST_ITEMS-', size=(45, 6), 
+                       enable_events=True, select_mode=sg.LISTBOX_SELECT_MODE_SINGLE)],
+            
+            # 操作按鈕
+            [sg.Text('', size=(LABEL_WIDTH, 1)),  # 空白對齊
+             sg.Button('▲ 上移', key='-MOVE_UP-', size=(8, 1)),
+             sg.Button('▼ 下移', key='-MOVE_DOWN-', size=(8, 1)),
+             sg.Button('刪除', key='-REMOVE_ITEM-', size=(8, 1)),
+             sg.Button('清空序列', key='-CLEAR_PLAYLIST-', size=(8, 1))],
+            
+            # 播放序列資訊
+            [sg.Text('序列狀態:', size=(LABEL_WIDTH, 1)),
+             sg.Text('空序列', key='-PLAYLIST_INFO-', size=(40, 1), text_color='gray')],
+            
+            [sg.Text('序列總時長:', size=(LABEL_WIDTH, 1)),
+             sg.Text('--', key='-PLAYLIST_DURATION-', size=(20, 1), text_color='gray')],
+            
+            # 快速操作
+            [sg.Text('快速操作:', size=(LABEL_WIDTH, 1)),
+             sg.Button('預覽序列時長', key='-PREVIEW_DURATION-', size=(12, 1)),
+             sg.Button('重複選中項', key='-DUPLICATE_SELECTED-', size=(12, 1))],
+            
+            [sg.Text('智慧處理:', size=(LABEL_WIDTH, 1)),
+             sg.Text('系統將自動處理音頻參數差異，無需手動干預', size=(30, 1), text_color='blue')],
         ]
 
     def _create_media_section(self) -> List[List[sg.Element]]:
@@ -1089,6 +1647,17 @@ class AudioRepeaterGUI:
             '計算重複次數': self._handle_calculate_repeat,
             '生成檔案': self._handle_generate_file,
             '聯絡資訊': self._handle_contact_info,
+            # 播放列表相關事件
+            '-PLAYLIST_MODE-': self._handle_playlist_mode,
+            '-TOGGLE_PLAYLIST-': self._handle_toggle_playlist,
+            '-ADD_TO_PLAYLIST-': self._handle_add_to_playlist,
+            '-MOVE_UP-': self._handle_move_up,
+            '-MOVE_DOWN-': self._handle_move_down,
+            '-REMOVE_ITEM-': self._handle_remove_item,
+            '-CLEAR_PLAYLIST-': self._handle_clear_playlist,
+            '-PREVIEW_DURATION-': self._handle_preview_duration,
+            '-DUPLICATE_SELECTED-': self._handle_duplicate_selected,
+            '-PLAYLIST_ITEMS-': self._handle_playlist_selection,
         }
 
         handler = event_handlers.get(event)
@@ -1316,12 +1885,7 @@ class AudioRepeaterGUI:
 
     def _handle_calculate_repeat(self, values: Dict) -> None:
         """處理計算重複次數"""
-        file_path = values['-FILE-']
         target_time = values['-TARGET_TIME-']
-
-        if not file_path:
-            self.window['-OUTPUT-'].print('錯誤: 請選擇音訊檔案')
-            return
 
         if not target_time:
             self.window['-OUTPUT-'].print('錯誤: 請輸入目標時間')
@@ -1329,16 +1893,60 @@ class AudioRepeaterGUI:
 
         try:
             target_minutes = float(target_time)
-            duration = self.repeater.get_audio_duration(file_path)
-
-            if duration:
-                self._display_calculation_results(file_path, target_minutes, 
-                                                duration, values)
+            
+            if self.playlist_mode:
+                # 播放列表模式：使用序列總時長計算
+                self._calculate_playlist_repeat(target_minutes, values)
             else:
-                self.window['-OUTPUT-'].print('錯誤: 無法讀取音訊檔案時長')
+                # 單檔案模式：使用單檔案時長計算
+                self._calculate_single_file_repeat(target_minutes, values)
 
         except ValueError:
             self.window['-OUTPUT-'].print('錯誤: 請輸入有效的數字')
+
+    def _calculate_playlist_repeat(self, target_minutes: float, values: Dict) -> None:
+        """計算播放列表重複次數"""
+        if not self.playlist_manager:
+            self.window['-OUTPUT-'].print('錯誤: 請先建立播放序列')
+            return
+
+        # 計算序列總時長
+        sequence_duration = self.playlist_manager.get_total_duration_estimate(
+            self.repeater.get_audio_duration
+        )
+        
+        if not sequence_duration:
+            self.window['-OUTPUT-'].print('錯誤: 無法計算序列時長（某些檔案讀取失敗）')
+            return
+
+        # 計算需要重複序列的次數
+        repeat_count = self.repeater.calculate_repeat_count(sequence_duration, target_minutes)
+        actual_duration = (sequence_duration * repeat_count) / 60
+
+        # 更新顯示
+        self.window['-REPEAT_COUNT-'].update(str(repeat_count))
+        
+        self.window['-OUTPUT-'].print('播放列表計算結果:')
+        self.window['-OUTPUT-'].print(f'  序列檔案數: {len(self.playlist_manager)}')
+        self.window['-OUTPUT-'].print(f'  序列總時長: {sequence_duration:.2f}秒')
+        self.window['-OUTPUT-'].print(f'  目標時間: {target_minutes}分鐘')
+        self.window['-OUTPUT-'].print(f'  需要重複整個序列: {repeat_count}次')
+        self.window['-OUTPUT-'].print(f'  實際總時長: {actual_duration:.2f}分鐘')
+        self.window['-OUTPUT-'].print('-' * 40)
+
+    def _calculate_single_file_repeat(self, target_minutes: float, values: Dict) -> None:
+        """計算單檔案重複次數"""
+        file_path = values['-FILE-']
+        
+        if not file_path:
+            self.window['-OUTPUT-'].print('錯誤: 請選擇音訊檔案')
+            return
+
+        duration = self.repeater.get_audio_duration(file_path)
+        if duration:
+            self._display_calculation_results(file_path, target_minutes, duration, values)
+        else:
+            self.window['-OUTPUT-'].print('錯誤: 無法讀取音訊檔案時長')
 
     def _display_calculation_results(self, file_path: str, target_minutes: float,
                                    duration: float, values: Dict) -> None:
@@ -1372,20 +1980,34 @@ class AudioRepeaterGUI:
 
     def _handle_generate_file(self, values: Dict) -> None:
         """處理生成檔案"""
-        required_fields = ['-FILE-', '-TARGET_TIME-', '-OUTPUT_NAME-', '-OUTPUT_DIR-']
-        if not all(values[field] for field in required_fields):
+        # 檢查基本必要欄位
+        basic_fields = ['-TARGET_TIME-', '-OUTPUT_NAME-', '-OUTPUT_DIR-']
+        if not all(values[field] for field in basic_fields):
             self.window['-OUTPUT-'].print('錯誤: 請填寫所有必要欄位')
             return
 
+        # 根據模式檢查額外要求
+        if self.playlist_mode:
+            if not self.playlist_manager:
+                self.window['-OUTPUT-'].print('錯誤: 播放列表模式需要先添加檔案到序列')
+                return
+        else:
+            if not values['-FILE-']:
+                self.window['-OUTPUT-'].print('錯誤: 單檔案模式需要選擇音訊檔案')
+                return
+
         try:
-            self._generate_audio_file(values)
+            if self.playlist_mode:
+                self._generate_from_playlist(values)
+            else:
+                self._generate_from_single_file(values)
         except ValueError:
             self.window['-OUTPUT-'].print('錯誤: 請輸入有效的數字')
         except Exception as e:
             self.window['-OUTPUT-'].print(f'錯誤: {str(e)}')
 
-    def _generate_audio_file(self, values: Dict) -> None:
-        """生成音訊檔案"""
+    def _generate_from_single_file(self, values: Dict) -> None:
+        """從單檔案生成音訊檔案"""
         file_path = values['-FILE-']
         target_minutes = float(values['-TARGET_TIME-'])
         output_name = values['-OUTPUT_NAME-']
@@ -1407,6 +2029,43 @@ class AudioRepeaterGUI:
 
         success, message, actual_output_path = self.repeater.create_repeated_audio(
             file_path, repeat_count, output_file, output_format)
+
+        if success and actual_output_path:
+            self._handle_successful_generation(actual_output_path, values)
+        else:
+            self.window['-OUTPUT-'].print(message)
+
+    def _generate_from_playlist(self, values: Dict) -> None:
+        """從播放序列生成音訊檔案"""
+        target_minutes = float(values['-TARGET_TIME-'])
+        output_name = values['-OUTPUT_NAME-']
+        output_dir = values['-OUTPUT_DIR-']
+        output_format = values['-OUTPUT_FORMAT-']
+
+        output_file = os.path.join(output_dir, f"{output_name}.{output_format}")
+
+        # 計算播放序列的基底時長
+        base_duration = self.playlist_manager.get_total_duration_estimate(
+            self.repeater.get_audio_duration
+        )
+        
+        if not base_duration:
+            self.window['-OUTPUT-'].print('錯誤: 無法讀取序列中的音訊檔案時長')
+            return
+
+        # 計算基底音訊需要重複的次數
+        base_repeat_count = self.repeater.calculate_repeat_count(base_duration, target_minutes)
+
+        self.window['-OUTPUT-'].print('開始處理播放序列...')
+        self.window['-OUTPUT-'].print(f'序列檔案數: {len(self.playlist_manager)}')
+        self.window['-OUTPUT-'].print(f'序列基底時長: {base_duration:.2f}秒')
+        self.window['-OUTPUT-'].print(f'基底重複次數: {base_repeat_count}')
+        self.window.refresh()
+
+        # 使用兩階段處理：序列組合 → 基底重複
+        success, message, actual_output_path = self.repeater.create_repeated_audio_from_playlist(
+            self.playlist_manager, base_repeat_count, output_file, output_format
+        )
 
         if success and actual_output_path:
             self._handle_successful_generation(actual_output_path, values)
@@ -1439,6 +2098,253 @@ class AudioRepeaterGUI:
         sg.popup(contact_text, title='聯絡資訊', 
                 button_color=('white', '#1f77b4'),
                 font=('Microsoft JhengHei', 12))
+
+    # 播放列表事件處理方法
+    def _handle_playlist_mode(self, values: Dict) -> None:
+        """處理播放列表模式切換"""
+        self.playlist_mode = values['-PLAYLIST_MODE-']
+        
+        if self.playlist_mode:
+            # 啟用播放列表模式 - 禁用單檔案功能
+            self._disable_single_file_mode()
+            # 自動展開播放列表管理區域
+            self._auto_expand_playlist_management()
+            self.window['-OUTPUT-'].print('🎵 播放列表模式已啟用')
+            self.window['-OUTPUT-'].print('💡 單檔案功能已停用，播放列表管理已自動展開')
+        else:
+            # 切換回單檔案模式 - 啟用單檔案功能，清空播放列表
+            self._enable_single_file_mode()
+            # 自動收起播放列表管理區域
+            self._auto_collapse_playlist_management()
+            self.playlist_manager.clear()
+            self._update_playlist_display()
+            self.window['-OUTPUT-'].print('📻 已切換回單檔案模式')
+            self.window['-OUTPUT-'].print('💡 播放列表已清空，播放列表管理已自動收起')
+
+    def _disable_single_file_mode(self) -> None:
+        """禁用單檔案模式的所有控件"""
+        # 禁用檔案選擇相關控件
+        self.window['-FILE-'].update(disabled=True, value='')
+        self.window['Browse'].update(disabled=True)
+        self.window['-DURATION-'].update('播放列表模式：請使用下方序列', text_color='orange')
+        
+        # 播放列表模式仍需要目標時間和計算功能
+        self.window['-TARGET_TIME-'].update(disabled=False)
+        self.window['計算重複次數'].update(disabled=False)  # 播放列表模式也需要計算
+        self.window['-REPEAT_COUNT-'].update('--', text_color='black')
+
+    def _enable_single_file_mode(self) -> None:
+        """啟用單檔案模式的所有控件"""
+        # 啟用檔案選擇相關控件
+        self.window['-FILE-'].update(disabled=False)
+        self.window['Browse'].update(disabled=False)
+        self.window['-DURATION-'].update('未選擇檔案', text_color='gray')
+        
+        # 啟用單檔案相關的計算和設定
+        self.window['-TARGET_TIME-'].update(disabled=False)
+        self.window['計算重複次數'].update(disabled=False)
+        self.window['-REPEAT_COUNT-'].update('--', text_color='black')
+
+    def _auto_expand_playlist_management(self) -> None:
+        """自動展開播放列表管理區域"""
+        # 如果還沒展開，則展開它
+        if not self.window['-PLAYLIST_SECTION-'].visible:
+            self.window['-PLAYLIST_SECTION-'].update(visible=True)
+            self.window['-TOGGLE_PLAYLIST-'].update('▼ 播放列表管理')
+            self._update_playlist_display()
+
+    def _auto_collapse_playlist_management(self) -> None:
+        """自動收起播放列表管理區域"""
+        # 如果已展開，則收起它
+        if self.window['-PLAYLIST_SECTION-'].visible:
+            self.window['-PLAYLIST_SECTION-'].update(visible=False)
+            self.window['-TOGGLE_PLAYLIST-'].update('▶ 播放列表管理')
+
+    def _handle_toggle_playlist(self, values: Dict) -> None:
+        """處理播放列表區域切換"""
+        current_visible = self.window['-PLAYLIST_SECTION-'].visible
+        self.window['-PLAYLIST_SECTION-'].update(visible=not current_visible)
+        
+        if current_visible:
+            self.window['-TOGGLE_PLAYLIST-'].update('▶ 播放列表管理')
+        else:
+            self.window['-TOGGLE_PLAYLIST-'].update('▼ 播放列表管理')
+            self._update_playlist_display()
+
+    def _handle_add_to_playlist(self, values: Dict) -> None:
+        """處理添加文件到播放序列"""
+        file_path = values['-PLAYLIST_FILE-']
+        
+        if not file_path:
+            self.window['-OUTPUT-'].print('❌ 請選擇要添加的音訊檔案')
+            return
+            
+        if not os.path.exists(file_path):
+            self.window['-OUTPUT-'].print('❌ 檔案不存在')
+            return
+            
+        # 提示用戶智慧型處理正在進行
+        if self.playlist_manager.items:
+            self.window['-OUTPUT-'].print('🤖 智慧型處理：檢查音頻參數兼容性...')
+        
+        success = self.playlist_manager.add_file(file_path, self.repeater)
+        if success:
+            filename = os.path.basename(file_path)
+            position = len(self.playlist_manager)
+            
+            # 檢查是否是預處理後的文件
+            if "auto_processed_" in filename and filename.endswith('.wav'):
+                original_name = filename.replace("auto_processed_", "").split("_")[0]
+                self.window['-OUTPUT-'].print(f'✅ 已自動處理並添加到序列第{position}位：{original_name} → 標準化格式')
+            else:
+                compatibility_msg = " (參數兼容)" if len(self.playlist_manager.items) > 1 else ""
+                self.window['-OUTPUT-'].print(f'✅ 已添加到序列第{position}位：{filename}{compatibility_msg}')
+            
+            self._update_playlist_display()
+            # 清空輸入框
+            self.window['-PLAYLIST_FILE-'].update('')
+        else:
+            self.window['-OUTPUT-'].print('❌ 添加失敗')
+
+    def _handle_move_up(self, values: Dict) -> None:
+        """處理項目上移"""
+        selected_indices = self.window['-PLAYLIST_ITEMS-'].get_indexes()
+        if not selected_indices:
+            self.window['-OUTPUT-'].print('❌ 請先選擇要移動的項目')
+            return
+            
+        index = selected_indices[0]
+        if self.playlist_manager.move_item_up(index):
+            self._update_playlist_display()
+            # 保持選擇狀態
+            if index > 0:
+                self.window['-PLAYLIST_ITEMS-'].set_value(
+                    [str(self.playlist_manager.items[index - 1])]
+                )
+            self.window['-OUTPUT-'].print('✅ 項目已上移')
+        else:
+            self.window['-OUTPUT-'].print('❌ 無法上移（已在頂部）')
+
+    def _handle_move_down(self, values: Dict) -> None:
+        """處理項目下移"""
+        selected_indices = self.window['-PLAYLIST_ITEMS-'].get_indexes()
+        if not selected_indices:
+            self.window['-OUTPUT-'].print('❌ 請先選擇要移動的項目')
+            return
+            
+        index = selected_indices[0]
+        if self.playlist_manager.move_item_down(index):
+            self._update_playlist_display()
+            # 保持選擇狀態
+            if index < len(self.playlist_manager) - 1:
+                self.window['-PLAYLIST_ITEMS-'].set_value(
+                    [str(self.playlist_manager.items[index + 1])]
+                )
+            self.window['-OUTPUT-'].print('✅ 項目已下移')
+        else:
+            self.window['-OUTPUT-'].print('❌ 無法下移（已在底部）')
+
+    def _handle_remove_item(self, values: Dict) -> None:
+        """處理刪除項目"""
+        selected_indices = self.window['-PLAYLIST_ITEMS-'].get_indexes()
+        if not selected_indices:
+            self.window['-OUTPUT-'].print('❌ 請先選擇要刪除的項目')
+            return
+            
+        index = selected_indices[0]
+        if self.playlist_manager.remove_item(index):
+            self._update_playlist_display()
+            self.window['-OUTPUT-'].print('✅ 項目已刪除')
+        else:
+            self.window['-OUTPUT-'].print('❌ 刪除失敗')
+
+    def _handle_clear_playlist(self, values: Dict) -> None:
+        """處理清空播放序列"""
+        if not self.playlist_manager:
+            self.window['-OUTPUT-'].print('❌ 播放序列已經是空的')
+            return
+            
+        self.playlist_manager.clear()
+        self._update_playlist_display()
+        self.window['-OUTPUT-'].print('🗑️ 播放序列已清空')
+
+    def _handle_duplicate_selected(self, values: Dict) -> None:
+        """處理重複選中的序列項目"""
+        selected_indices = self.window['-PLAYLIST_ITEMS-'].get_indexes()
+        if not selected_indices:
+            self.window['-OUTPUT-'].print('❌ 請先在播放序列中選擇要重複的項目')
+            return
+            
+        index = selected_indices[0]
+        selected_item = self.playlist_manager.items[index]
+        
+        # 提示用戶智慧型處理正在進行
+        self.window['-OUTPUT-'].print('🤖 智慧型處理：檢查音頻參數兼容性...')
+        
+        # 添加相同的檔案到序列末尾
+        success = self.playlist_manager.add_file(selected_item.file_path, self.repeater)
+        if success:
+            self._update_playlist_display()
+            filename = os.path.basename(selected_item.file_path)
+            new_position = len(self.playlist_manager)
+            self.window['-OUTPUT-'].print(f'✅ 已將 {filename} 重複添加到序列第{new_position}位')
+        else:
+            self.window['-OUTPUT-'].print('❌ 重複添加失敗')
+
+
+
+
+    def _handle_preview_duration(self, values: Dict) -> None:
+        """處理預覽序列時長"""
+        if not self.playlist_manager:
+            self.window['-OUTPUT-'].print('❌ 播放序列為空')
+            return
+            
+        total_duration = self.playlist_manager.get_total_duration_estimate(
+            self.repeater.get_audio_duration
+        )
+        
+        if total_duration is None:
+            self.window['-OUTPUT-'].print('❌ 無法計算時長（某些檔案讀取失敗）')
+            return
+            
+        minutes = int(total_duration // 60)
+        seconds = int(total_duration % 60)
+        self.window['-OUTPUT-'].print(f'📊 播放序列總時長：{minutes}分{seconds}秒 ({total_duration:.2f}秒)')
+
+    def _handle_playlist_selection(self, values: Dict) -> None:
+        """處理播放列表選擇變化"""
+        selected_indices = self.window['-PLAYLIST_ITEMS-'].get_indexes()
+        if selected_indices:
+            index = selected_indices[0]
+            item = self.playlist_manager.items[index]
+            self.window['-OUTPUT-'].print(f'📋 已選擇：{item}')
+
+    def _update_playlist_display(self) -> None:
+        """更新播放序列顯示"""
+        items_display = [str(item) for item in self.playlist_manager.items]
+        self.window['-PLAYLIST_ITEMS-'].update(values=items_display)
+        
+        if self.playlist_manager:
+            count = len(self.playlist_manager)
+            info_text = f'共 {count} 個檔案，按順序播放'
+            self.window['-PLAYLIST_INFO-'].update(info_text, text_color='green')
+            
+            # 即時計算並顯示序列總時長
+            total_duration = self.playlist_manager.get_total_duration_estimate(
+                self.repeater.get_audio_duration
+            )
+            
+            if total_duration:
+                minutes = int(total_duration // 60)
+                seconds = int(total_duration % 60)
+                duration_text = f'{minutes}分{seconds}秒 ({total_duration:.2f}秒)'
+                self.window['-PLAYLIST_DURATION-'].update(duration_text, text_color='blue')
+            else:
+                self.window['-PLAYLIST_DURATION-'].update('無法計算（檔案讀取失敗）', text_color='red')
+        else:
+            self.window['-PLAYLIST_INFO-'].update('空序列', text_color='gray')
+            self.window['-PLAYLIST_DURATION-'].update('--', text_color='gray')
 
     def _cleanup(self) -> None:
         """清理資源"""
